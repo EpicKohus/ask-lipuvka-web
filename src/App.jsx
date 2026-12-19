@@ -4726,6 +4726,8 @@ function AskLipuvkaWeb() {
   );
 }
 
+import { getDocFromServer } from 'firebase/firestore';
+
 const pokerInitialNames = ["Radek Mánek", "Milan Jacko", "Honza od Báry", "Petr Drobeček", "Ivoš Rychlý", "Kamila Mánková", "Milan Taraba", "Jaroslav Urbánek", "Víťa Kotásek", "Honza Zorník", "Michal Valko", "Tomáš Vrbovský", "Honza Pospíšil", "Michal Kubát"];
 function pokerRandomBelow(max) {
   const limit = 4294967296 - (4294967296 % max);
@@ -4791,7 +4793,8 @@ function pokerTick(s, now=Date.now()) {
   let index=s.index, deadline=s.deadline;
   while(now>=deadline && index<s.levels.length-1){index++;deadline+=s.levels[index].minutes*60000;}
   if(now>=deadline) return {...s,index,seconds:0,running:false,deadline:null};
-  return {...s,index,deadline,seconds:Math.ceil((deadline-now)/1000)};
+  const seconds=Math.ceil((deadline-now)/1000);
+  return index===s.index&&deadline===s.deadline&&seconds===s.seconds?s:{...s,index,deadline,seconds};
 }
 const pokerWallClockFormat=new Intl.DateTimeFormat('cs-CZ',{timeZone:'Europe/Prague',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
 function PokerWallClock(){
@@ -4834,7 +4837,97 @@ function PokerTournament(){
   const canEdit=controlPage&&user?.email?.toLowerCase()==='radek.manek86@gmail.com'&&user.emailVerified;
   const remoteDoc=useMemo(()=>doc(db,'pokerTournaments','christmas-2026'),[]);
   useEffect(()=>onAuthStateChanged(auth,u=>{setUser(u);setAuthReady(true);}),[]);
-  useEffect(()=>onSnapshot(remoteDoc,{includeMetadataChanges:true},snap=>{setRemoteReady(true);setExistsRemote(snap.exists());setSyncError(snap.metadata.fromCache?'Čekám na spojení se serverem.': '');if(snap.exists())setLocalState(pokerTick({...pokerDefault(),...snap.data()}));},()=>{setRemoteReady(true);setSyncError('Turnaj nelze načíst. Zkontroluj připojení a pravidla Firestore.');}),[remoteDoc]);
+  useEffect(()=>{
+    let active=true,unsubscribe=null,generation=0,serverRevision=0,lastServerAt=0,lastRestart=0,polling=false,listenerFailed=false,hasServerState=false,hasCachedState=false;
+    const applySnapshot=(snap,fromListener)=>{
+      if(!active)return;
+      setRemoteReady(true);
+      if(snap.metadata.fromCache){
+        // Never replace a newer confirmed state with an old offline snapshot.
+        if(!hasServerState&&!hasCachedState&&snap.exists()){
+          hasCachedState=true;setExistsRemote(true);
+          setLocalState(pokerTick({...pokerDefault(),...snap.data()}));
+        }
+        setSyncError('Čekám na spojení se serverem. Poslední známý stav zůstává zobrazený.');
+        return;
+      }
+      hasServerState=true;lastServerAt=Date.now();
+      if(fromListener){listenerFailed=false;serverRevision++;}
+      setExistsRemote(snap.exists());setSyncError('');
+      if(snap.exists()){
+        const next=pokerTick({...pokerDefault(),...snap.data()});
+        setLocalState(next);
+        // Persist only received snapshots, not the four timer ticks per second.
+        try{localStorage.setItem(POKER_KEY,JSON.stringify(next));}catch{}
+      }
+    };
+    const connect=()=>{
+      if(!active)return;
+      lastRestart=Date.now();
+      const id=++generation;
+      unsubscribe?.();unsubscribe=null;
+      unsubscribe=onSnapshot(remoteDoc,{includeMetadataChanges:true},snap=>{
+        if(active&&id===generation)applySnapshot(snap,true);
+      },()=>{
+        if(!active||id!==generation)return;
+        listenerFailed=true;setRemoteReady(true);
+        setSyncError('Spojení s turnajem vypadlo. Automaticky se obnovuje…');
+      });
+    };
+    const poll=async()=>{
+      if(!active||controlPage||polling||navigator.onLine===false)return;
+      polling=true;
+      const revision=serverRevision;
+      try{
+        const snap=await getDocFromServer(remoteDoc);
+        // A live update received during a pending read takes priority.
+        if(active&&revision===serverRevision)applySnapshot(snap,false);
+      }catch{
+        if(active&&Date.now()-lastServerAt>35000)setSyncError('TV dočasně bez spojení. Zkouším obnovit připojení…');
+      }finally{polling=false;}
+    };
+    const recover=()=>{
+      if(!active||navigator.onLine===false)return;
+      if(Date.now()-lastRestart>1000)connect();void poll();
+    };
+    const onVisible=()=>{if(document.visibilityState==='visible')recover();};
+    const onOffline=()=>{if(active)setSyncError('Bez připojení k internetu. Čekám na obnovení…');};
+    connect();
+    const watchdog=setInterval(()=>{
+      if(navigator.onLine===false)return;
+      if(listenerFailed||(!controlPage&&Date.now()-lastServerAt>45000&&Date.now()-lastRestart>30000))connect();
+      if(!controlPage)void poll();
+    },15000);
+    window.addEventListener('online',recover);
+    window.addEventListener('offline',onOffline);
+    window.addEventListener('focus',recover);
+    window.addEventListener('pageshow',recover);
+    document.addEventListener('visibilitychange',onVisible);
+    return()=>{
+      active=false;generation++;unsubscribe?.();clearInterval(watchdog);
+      window.removeEventListener('online',recover);window.removeEventListener('offline',onOffline);
+      window.removeEventListener('focus',recover);window.removeEventListener('pageshow',recover);
+      document.removeEventListener('visibilitychange',onVisible);
+    };
+  },[remoteDoc,controlPage]);
+
+  useEffect(()=>{
+    if(controlPage||!navigator.wakeLock)return;
+    let active=true,lock=null,requesting=false;
+    const keepAwake=async()=>{
+      if(!active||requesting||document.visibilityState!=='visible'||(lock&&!lock.released))return;
+      requesting=true;
+      try{
+        const next=await navigator.wakeLock.request('screen');
+        if(!active)await next.release();else lock=next;
+      }catch{}finally{requesting=false;}
+    };
+    void keepAwake();
+    document.addEventListener('visibilitychange',keepAwake);
+    window.addEventListener('focus',keepAwake);
+    return()=>{active=false;document.removeEventListener('visibilitychange',keepAwake);window.removeEventListener('focus',keepAwake);if(lock&&!lock.released)lock.release().catch(()=>{});};
+  },[controlPage]);
+
   async function setState(update){
     if(!canEdit||!existsRemote||syncError)return;
     setSaving(n=>n+1);
@@ -4847,7 +4940,6 @@ function PokerTournament(){
   }
 
   useEffect(()=>{const timer=setInterval(()=>setLocalState(s=>pokerTick(s)),250);return()=>clearInterval(timer);},[]);
-  useEffect(()=>{try{localStorage.setItem(POKER_KEY,JSON.stringify(state));}catch{setNotice('Prohlížeč neumožňuje uložit turnaj. Nezavírej tuto stránku.');}},[state]);
   const level=state.levels[state.index], next=state.levels[state.index+1];
   const money=n=>new Intl.NumberFormat('cs-CZ',{maximumFractionDigits:0}).format(n)+' Kč';
   const clock=n=>`${String(Math.floor(n/60)).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`;
