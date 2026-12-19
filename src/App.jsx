@@ -4848,6 +4848,88 @@ function PokerBlinds({level,anteMode}){
     {bbAnte&&ante>0&&<div className="poker-blind-total">Hráč na BB celkem: <strong>{(Number(level.big)+Number(ante)).toLocaleString('cs-CZ')}</strong></div>}
   </div>;
 }
+function pokerSoundAnnouncement(level,anteMode,wasBreak){
+  if(level.break)return 'Přestávka. '+level.minutes+' minut.';
+  const ante=anteMode==='bb'?level.big:level.ante;
+  return (wasBreak?'Pokračujeme ve hře. ':'Zvyšujeme blindy. ')+'Malý blind '+level.small+'. Velký blind '+level.big+'. '+(ante>0?(anteMode==='bb'?'Ante velkého blindu ':'Ante ')+ante+'.':'');
+}
+function pokerSoundCue(previous,current){
+  if(!previous||!current.ready)return null;
+  if(current.index>previous.index)return 'level';
+  if(current.index!==previous.index)return null;
+  if(previous.running&&!current.running&&current.seconds===0&&previous.seconds>0)return 'end';
+  if(current.running&&current.seconds>=1&&current.seconds<=5&&current.seconds!==previous.seconds)return 'beep';
+  return null;
+}
+function usePokerAudio(state,ready,setNotice){
+  const [enabled,setEnabled]=useState(false);
+  const context=useRef(null), previous=useRef(null), lastBeep=useRef(null), voiceTimer=useRef(null);
+  const speak=message=>{
+    try{
+      if(!window.speechSynthesis||!window.SpeechSynthesisUtterance)return;
+      const utterance=new SpeechSynthesisUtterance(message);
+      utterance.lang='cs-CZ';utterance.rate=0.95;utterance.volume=1;
+      const voice=window.speechSynthesis.getVoices().find(v=>/^cs(?:[-_]|$)/i.test(v.lang));
+      if(voice)utterance.voice=voice;
+      window.speechSynthesis.cancel();window.speechSynthesis.speak(utterance);
+    }catch{}
+  };
+  const play=tones=>{
+    try{
+      const ctx=context.current;
+      if(!ctx||ctx.state!=='running')return;
+      let start=ctx.currentTime+0.015;
+      for(const [frequency,duration,gap] of tones){
+        const oscillator=ctx.createOscillator(),gain=ctx.createGain();
+        oscillator.type='sine';oscillator.frequency.value=frequency;
+        gain.gain.setValueAtTime(0.001,start);
+        gain.gain.exponentialRampToValueAtTime(0.22,start+0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001,start+duration);
+        oscillator.connect(gain);gain.connect(ctx.destination);
+        oscillator.start(start);oscillator.stop(start+duration+0.015);
+        oscillator.onended=()=>{oscillator.disconnect();gain.disconnect();};
+        start+=duration+gap;
+      }
+    }catch{}
+  };
+  const toggle=()=>{
+    if(enabled){
+      setEnabled(false);clearTimeout(voiceTimer.current);
+      try{window.speechSynthesis?.cancel();context.current?.suspend().catch(()=>{});}catch{}
+      return;
+    }
+    const Audio=window.AudioContext||window.webkitAudioContext;
+    const canSpeak=Boolean(window.speechSynthesis&&window.SpeechSynthesisUtterance);
+    if(!Audio&&!canSpeak){setNotice('Tento prohlížeč nepodporuje zvukové upozornění.');return;}
+    setEnabled(true);setNotice('');
+    if(Audio){
+      try{
+        if(!context.current||context.current.state==='closed')context.current=new Audio();
+        context.current.resume().then(()=>play([[880,0.12,0]])).catch(()=>setNotice('Zvukové pípání se nepodařilo spustit. Zkus zvuk zapnout znovu.'));
+      }catch{setNotice('Zvukové pípání se nepodařilo spustit.');}
+    }else setNotice('Prohlížeč nepodporuje pípání. K dispozici je pouze hlas, pokud je podporován.');
+    if(canSpeak)speak('Zvuk zapnut.');
+  };
+  useEffect(()=>{
+    const level=state.levels[state.index];
+    const current={ready,index:state.index,seconds:state.seconds,running:state.running,break:Boolean(level?.break)};
+    const before=previous.current;previous.current=current;
+    if(!enabled||!ready||!before?.ready)return;
+    if(current.index!==before.index||current.seconds>5)lastBeep.current=null;
+    const cue=pokerSoundCue(before,current);
+    if(cue==='beep'){
+      const key=current.index+':'+current.seconds;
+      if(lastBeep.current!==key){lastBeep.current=key;play([[current.seconds===1?1100:880,0.14,0]]);}
+    }else if(cue==='level'||cue==='end'){
+      clearTimeout(voiceTimer.current);
+      play([[660,0.12,0.04],[990,0.22,0]]);
+      const message=cue==='end'?'Level skončil.':pokerSoundAnnouncement(level,state.anteMode,before.break);
+      voiceTimer.current=setTimeout(()=>speak(message),400);
+    }
+  },[enabled,ready,state.index,state.seconds,state.running,state.anteMode,state.levels]);
+  useEffect(()=>()=>{clearTimeout(voiceTimer.current);try{window.speechSynthesis?.cancel();context.current?.close().catch(()=>{});}catch{}},[]);
+  return {enabled,toggle};
+}
 function PokerTournament(){
   const [state,setLocalState]=useState(()=>{try{const s=JSON.parse(localStorage.getItem(POKER_KEY)); if(s && Array.isArray(s.levels)&&s.levels.length&&s.index>=0&&s.index<s.levels.length&&s.levels.every(l=>l.minutes>=1)) return pokerTick({...pokerDefault(),...pokerMigrate(s)});}catch{} return pokerDefault();});
   const [tv,setTv]=useState(false), [settings,setSettings]=useState(true), [time,setTime]=useState('30:00'), [notice,setNotice]=useState('');
@@ -4858,6 +4940,7 @@ function PokerTournament(){
   useEffect(()=>{const onFullscreen=()=>setTv(document.fullscreenElement===root.current);document.addEventListener('fullscreenchange',onFullscreen);return()=>document.removeEventListener('fullscreenchange',onFullscreen);},[]);
   const controlPage=useLocation().pathname.replace(/\/$/,'')==='/turnaj/ovladani';
   const [user,setUser]=useState(null), [authReady,setAuthReady]=useState(false), [remoteReady,setRemoteReady]=useState(false), [existsRemote,setExistsRemote]=useState(false), [syncError,setSyncError]=useState(''), [saving,setSaving]=useState(0);
+  const pokerAudio=usePokerAudio(state,!controlPage&&remoteReady&&existsRemote,setNotice);
   const [installPrompt,setInstallPrompt]=useState(null);
   const [installed,setInstalled]=useState(()=>window.matchMedia('(display-mode: standalone)').matches || Boolean(window.navigator.standalone));
   useEffect(()=>{
@@ -5020,7 +5103,7 @@ function PokerTournament(){
 
 .poker-page .poker-info{width:min(850px,94vw);max-height:88vh;overflow:auto;border:1px solid #73835c;border-radius:24px;background:#10291e;color:#f5f0dc;padding:28px;box-shadow:0 24px 80px #0008}.poker-info::backdrop{background:#000b}.poker-info-head{display:flex;align-items:center;justify-content:space-between;gap:15px}.poker-info-head h2{margin:0}.poker-info-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin:20px 0 0}.poker-info-grid>div{padding:16px;background:#ffffff07;border-radius:12px}.poker-info-grid dt{font-size:13px;color:#bed0c3;margin-bottom:6px}.poker-info-grid dd{margin:0;font-size:18px;font-weight:700;line-height:1.4}.poker-page{min-height:100vh;background:radial-gradient(ellipse at top,#184536,#071811 65%);color:#f5f0dc;font-family:Inter,system-ui,sans-serif;padding:28px;box-sizing:border-box;overflow:auto}.poker-page *{box-sizing:border-box}.poker-page button,.poker-page input{font:inherit}.poker-page button{cursor:pointer;border:1px solid #476555;background:#203c30;color:#fff;border-radius:12px;padding:11px 17px;font-weight:700}.poker-page button:disabled{opacity:.35;cursor:default}.poker-page .poker-gold{background:#e8c577;color:#17251b;border-color:#e8c577}.poker-page header{display:flex;justify-content:space-between;align-items:center;gap:20px;max-width:1400px;margin:auto}.poker-page header img{width:76px;height:76px;object-fit:contain}.poker-brand{display:flex;gap:18px;align-items:center}.poker-wall-clock{flex-shrink:0;text-align:center;padding:10px 18px;background:#ffffff08;border:1px solid #49604a;border-radius:14px}.poker-wall-clock span{display:block;color:#b4cabb;font-size:12px;letter-spacing:.08em;text-transform:uppercase}.poker-wall-clock time{display:block;font-size:clamp(25px,3vw,44px);line-height:1.2;font-weight:800;font-variant-numeric:tabular-nums;color:#f4d995}.poker-tv .poker-wall-clock time{font-size:clamp(32px,3.8vw,60px)}.poker-page h1{font-size:clamp(20px,3vw,36px);margin:6px 0}.poker-kicker{text-transform:uppercase;color:#dfbd78;letter-spacing:.18em;font-size:12px}.poker-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin:18px 0}.poker-board{max-width:1400px;margin:30px auto;display:grid;grid-template-columns:2fr 1fr;gap:22px}.poker-card{background:linear-gradient(135deg,#153429,#0c231a);border:1px solid #49604a;border-radius:24px;padding:25px;box-shadow:0 20px 60px #0003}.poker-clock{text-align:center;position:relative}.poker-count{font-variant-numeric:tabular-nums;font-size:clamp(78px,13vw,180px);line-height:1.2;font-weight:800;color:#f4d995;letter-spacing:-.04em}.poker-blinds{font-size:clamp(30px,5vw,65px);font-weight:800;margin:12px 0}.poker-blind-display{margin:8px 0 12px}.poker-blind-line{display:flex;align-items:flex-start;justify-content:center;gap:clamp(5px,1.3vw,22px)}.poker-blind-part{min-width:0;flex:0 1 auto;display:flex;flex-direction:column;align-items:center;gap:3px}.poker-blind-label{font-size:clamp(10px,1.2vw,18px);font-weight:800;letter-spacing:.04em;color:#bed0c3;white-space:nowrap}.poker-blind-number,.poker-blind-separator{font-size:clamp(23px,4.1vw,65px);font-weight:900;line-height:1.15;font-variant-numeric:tabular-nums;white-space:nowrap}.poker-blind-separator{color:#bdab79;align-self:flex-start;margin-top:clamp(17px,1.9vw,29px)}.poker-blind-number{color:#f5f0dc}.poker-blind-chips{display:flex;flex-wrap:wrap;justify-content:center;gap:5px 9px;min-height:31px}.poker-blind-chip-group{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;font-size:clamp(15px,1.5vw,24px);color:#f5f0dc}.poker-blind-display .poker-chip-token,.poker-tv .poker-blind-display .poker-chip-token{width:clamp(24px,2.4vw,40px);height:clamp(24px,2.4vw,40px);border-width:3px}.poker-blind-total{margin-top:8px;font-size:clamp(16px,1.6vw,25px);color:#bed0c3}.poker-blind-total strong{color:#efd18b}.poker-tv .poker-blind-number,.poker-tv .poker-blind-separator{font-size:clamp(26px,4.2vw,72px)}@media(max-width:500px){.poker-blind-line{gap:4px}.poker-blind-number,.poker-blind-separator,.poker-tv .poker-blind-number,.poker-tv .poker-blind-separator{font-size:clamp(17px,4.7vw,24px)}.poker-blind-label{font-size:9px}.poker-blind-separator{margin-top:13px}}.poker-sub{color:#b4cabb}.poker-chip{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;border:6px dashed #f4dcac;background:#ac3540;border-radius:50%;margin:0 5px;box-shadow:0 4px 0 #0005;font-weight:bold}.poker-chip:nth-child(2){background:#256854}.poker-chip:nth-child(3){background:#253c63}.poker-chip-legend{display:flex;justify-content:center;align-items:center;gap:clamp(12px,1.5vw,25px);flex-wrap:wrap;margin:0 auto 12px}.poker-chip-value{display:inline-flex;align-items:center;gap:8px;white-space:nowrap;font-size:clamp(20px,2.1vw,34px);font-variant-numeric:tabular-nums;color:#f5f0dc}.poker-chip-value strong{font-weight:800}.poker-chip-token{display:inline-block;width:clamp(35px,3vw,52px);height:clamp(35px,3vw,52px);border:5px dashed #b6b6b6;border-radius:50%;box-shadow:0 2px 0 #0008,inset 0 0 0 1px #0005;flex-shrink:0}.poker-tv .poker-chip-value{font-size:clamp(23px,2.6vw,42px)}.poker-tv .poker-chip-token{width:clamp(38px,3.3vw,60px);height:clamp(38px,3.3vw,60px)}.poker-stats{display:grid;grid-template-columns:1fr 1fr;gap:12px}.poker-stat{padding:16px;background:#ffffff08;border-radius:14px}.poker-stat strong{display:block;font-size:26px;color:#efd18b;margin-top:8px}.poker-payout{display:flex;justify-content:space-between;padding:14px 0;border-bottom:1px solid #ffffff16}.poker-page h2{font-size:20px;margin:0 0 18px}.poker-settings{max-width:1400px;margin:20px auto}.poker-fields{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}.poker-page label{display:flex;flex-direction:column;gap:7px;color:#bed0c3;font-size:14px}.poker-page input{width:100%;border:1px solid #53725e!important;border-radius:8px;background:#0c2118!important;color:#fff!important;padding:10px;min-width:0}.poker-time-input{width:115px!important}.poker-levels{overflow:auto;margin-top:25px}.poker-page table{width:100%;border-collapse:collapse;min-width:560px}.poker-page th,.poker-page td{padding:8px;text-align:left}.poker-page tr.poker-current{background:#e8c57720}.poker-page td input{max-width:130px}.poker-foot{max-width:1400px;margin:auto;text-align:center;color:#adc3b3;font-size:13px}.poker-error{color:#ffb6a4;margin:15px auto;text-align:center}.poker-tv .poker-count{font-size:clamp(110px,16vw,250px)}.poker-tv .poker-board{max-width:1700px}.poker-tv header{max-width:1700px}.poker-tv .poker-settings,.poker-tv .poker-edit,.poker-tv .poker-foot{display:none}@media(max-width:800px){.poker-page{padding:16px}.poker-page header{flex-direction:column;align-items:flex-start}.poker-board{grid-template-columns:1fr}.poker-fields{grid-template-columns:1fr 1fr}.poker-brand img{width:60px!important;height:60px!important}.poker-card{padding:18px}}
 `}</style>
-    <header><div className="poker-brand"><img src="/logo.png" alt="ASK Lipůvka"/><div><div className="poker-kicker">♠ Vánoční pokerový večer ♦</div><h1>Vánoční turnaj v pokeru ASK Lipůvka</h1><span className="poker-sub">19. prosince 2026 · sraz v 15:00 · začátek v 15:30 · Areál ASK Lipůvka</span></div></div>{!controlPage&&<PokerWallClock/>}<div className="poker-actions">{!controlPage&&!tv&&<><button onClick={()=>infoDialog.current?.showModal()}>Info o turnaji ⓘ</button>{state.showPlayers&&<button onClick={()=>playersDialog.current?.showModal()}>Seznam hráčů</button>}</>}<button onClick={toggleTv}>{tv?'Zpět z TV':'Celá obrazovka ⛶'}</button>{canEdit&&!tv&&<button onClick={()=>setSettings(!settings)}>{settings?'Skrýt nastavení':'Nastavení turnaje'}</button>}</div></header>
+    <header><div className="poker-brand"><img src="/logo.png" alt="ASK Lipůvka"/><div><div className="poker-kicker">♠ Vánoční pokerový večer ♦</div><h1>Vánoční turnaj v pokeru ASK Lipůvka</h1><span className="poker-sub">19. prosince 2026 · sraz v 15:00 · začátek v 15:30 · Areál ASK Lipůvka</span></div></div>{!controlPage&&<PokerWallClock/>}<div className="poker-actions">{!controlPage&&!tv&&<><button onClick={()=>infoDialog.current?.showModal()}>Info o turnaji ⓘ</button>{state.showPlayers&&<button onClick={()=>playersDialog.current?.showModal()}>Seznam hráčů</button>}</>}{!controlPage&&<button aria-pressed={pokerAudio.enabled} onClick={pokerAudio.toggle}>{pokerAudio.enabled?'🔊 Zvuk zapnutý':'🔇 Zapnout zvuk'}</button>}<button onClick={toggleTv}>{tv?'Zpět z TV':'Celá obrazovka ⛶'}</button>{canEdit&&!tv&&<button onClick={()=>setSettings(!settings)}>{settings?'Skrýt nastavení':'Nastavení turnaje'}</button>}</div></header>
     {controlPage&&<section className="poker-card poker-settings"><h2>Ovládání turnaje</h2>{!installed&&<div className="poker-actions"><button className="poker-gold" onClick={installPoker}>📲 Instalovat POKER ovladač</button></div>}<a href="/turnaj" target="_blank" rel="noreferrer" style={{color:'#efd18b'}}>Otevřít TV obrazovku ↗</a>{!authReady?<p>Ověřuji přihlášení…</p>:!user?<button onClick={()=>signInWithPopup(auth,googleProvider).catch(()=>setNotice('Přihlášení se nepodařilo. Povol vyskakovací okno a zkus to znovu.'))}>Přihlásit přes Google</button>:<><p>{user.email} {canEdit?'· správce turnaje':'· tento účet nemá právo měnit turnaj'}</p><button onClick={()=>signOut(auth)}>Odhlásit</button></>}{canEdit&&remoteReady&&!existsRemote&&!syncError&&<button disabled={saving>0} onClick={initializeTournament}>Vytvořit sdílený turnaj z tohoto nastavení</button>}<p>{saving>0?'Ukládám změny…':existsRemote&&!syncError?'Připojeno · změny se přenášejí na TV':''}</p></section>}
     {(!remoteReady||!existsRemote||syncError)&&<p className="poker-error" role="status">{syncError||(!remoteReady?'Načítám turnaj…':'Turnaj zatím není vytvořený. Správce ho připraví v ovládání.')}</p>}
     {notice&&<div className="poker-error" role="status">{notice}</div>}
